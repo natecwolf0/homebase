@@ -1497,7 +1497,9 @@ export default function App() {
     };
     commitProps((ps) => [...ps, p]); setActiveId(p.id); setView("edit");
   };
-  const update = (patch) => commitProps((ps) => ps.map((p) => (p.id === activeId ? { ...p, ...patch } : p)));
+  // patch can be an object, or a function of the CURRENT property (used after slow AI calls,
+  // so results merge into what's there now instead of overwriting checks ticked meanwhile)
+  const update = (patch) => commitProps((ps) => ps.map((p) => (p.id === activeId ? { ...p, ...(typeof patch === "function" ? patch(p) : patch) } : p)));
   const del = (id) => { commitProps((ps) => ps.filter((p) => p.id !== id)); if (activeId === id) { setActiveId(null); setView("list"); } };
 
   if (!loaded) return <div style={{ padding: 40, fontFamily: "Georgia, serif", color: C.sub }}>Loading your properties…</div>;
@@ -2636,12 +2638,13 @@ This text is the listing's "${sourceLabel}" section — features are seller-desc
     // observation, merging their panel updates and insights.
     if (ws || ff) {
       setAiBusy(true); setAiMsg("Reading the listing with AI…");
-      const reno = { ...(prop.renovations || {}) };
-      const env = { ...(prop.environment || {}) };
-      const crit = { ...(prop.criteriaCheck || {}) };
-      const adjustments = [...(prop.adjustments || [])];
-      let allCustom = [...(prop.renoCustom || [])];
-      let allInsights = [...(prop.insights || [])];
+      const reno0 = prop.renovations || {}, env0 = prop.environment || {}, crit0 = prop.criteriaCheck || {};
+      const reno = { ...reno0 };
+      const env = { ...env0 };
+      const crit = { ...crit0 };
+      const addedAdjustments = [];
+      let addedCustom = [];
+      let addedInsights = [];
       let anyErr = false;
 
       const blocks = [];
@@ -2650,11 +2653,21 @@ This text is the listing's "${sourceLabel}" section — features are seller-desc
       for (const [label, textBlk] of blocks) {
         const res = await interpretBlock(textBlk, label, reno, env, crit);
         if (res.error) { anyErr = true; continue; }
-        allCustom = [...allCustom, ...res.newCustom];
-        allInsights = [...allInsights, ...res.insights];
-        adjustments.push({ id: uid(), source: `From listing "${label}": ${textBlk.slice(0, 200)}${textBlk.length > 200 ? "…" : ""}`, status: "logged", kind: "usd", amt: 0, matched: res.matched, unplaced: res.matched.length === 0, fromListing: true });
+        addedCustom = [...addedCustom, ...res.newCustom];
+        addedInsights = [...addedInsights, ...res.insights];
+        addedAdjustments.push({ id: uid(), source: `From listing "${label}": ${textBlk.slice(0, 200)}${textBlk.length > 200 ? "…" : ""}`, status: "logged", kind: "usd", amt: 0, matched: res.matched, unplaced: res.matched.length === 0, fromListing: true });
       }
-      update({ renovations: reno, environment: env, criteriaCheck: crit, renoCustom: allCustom, insights: allInsights, adjustments });
+      // Merge ONLY what the AI changed into the property as it is NOW — anything you ticked
+      // or edited while the AI was reading is kept.
+      const changed = (now, then, base) => { const o = { ...(base || {}) }; Object.keys(now).forEach((k) => { if (now[k] !== then[k]) o[k] = now[k]; }); return o; };
+      update((cur) => ({
+        renovations: changed(reno, reno0, cur.renovations),
+        environment: changed(env, env0, cur.environment),
+        criteriaCheck: changed(crit, crit0, cur.criteriaCheck),
+        renoCustom: [...(cur.renoCustom || []), ...addedCustom],
+        insights: [...(cur.insights || []), ...addedInsights],
+        adjustments: [...(cur.adjustments || []), ...addedAdjustments],
+      }));
       setAiBusy(false);
       setAiMsg(anyErr ? "Facts saved. AI interpretation partly failed — you can re-run from the Assessment tab." : "Facts saved and the listing was interpreted into your observations and panels.");
     } else {
@@ -2801,36 +2814,40 @@ Interpret generously — err toward flagging. The user reviews and removes anyth
       const parsed = JSON.parse(textOut);
 
       const patches = { renovations: { ...reno }, environment: { ...env }, criteriaCheck: { ...crit } };
+      const addReno = {}, addEnv = {}, addCrit = {};
       const matched = [];
 
       (parsed.renovations || []).forEach((r) => {
         const def = renoDefs.find((d) => d.key === r.key);
-        if (def) { patches.renovations[r.key] = { on: true, cost: (reno[r.key]?.cost ?? def.cost) }; matched.push({ area: "Renovation", label: def.label }); }
+        if (def) { patches.renovations[r.key] = addReno[r.key] = { on: true, cost: (reno[r.key]?.cost ?? def.cost) }; matched.push({ area: "Renovation", label: def.label }); }
       });
       const newCustom = (parsed.customRenovations || []).map((c) => ({ id: uid(), label: c.label, cost: "" }));
       (parsed.customRenovations || []).forEach((c) => matched.push({ area: "Renovation", label: c.label + " (custom)" }));
       (parsed.environment || []).forEach((e) => {
         const def = envDefs.find((d) => d.key === e.key);
-        if (def) { patches.environment[e.key] = { sev: Math.max(1, Math.min(3, num(e.severity) || 2)), override: "" }; matched.push({ area: "Environment", label: def.label }); }
+        if (def) { patches.environment[e.key] = addEnv[e.key] = { sev: Math.max(1, Math.min(3, num(e.severity) || 2)), override: "" }; matched.push({ area: "Environment", label: def.label }); }
       });
       (parsed.niceToHaves || []).forEach((n) => {
         const def = critFeatures.find((d) => d.key === n.key);
-        if (def) { patches.criteriaCheck[n.key] = true; matched.push({ area: "Nice-to-have", label: def.label }); }
+        if (def) { patches.criteriaCheck[n.key] = addCrit[n.key] = true; matched.push({ area: "Nice-to-have", label: def.label }); }
       });
 
       const insights = (parsed.insights || []).filter((i) => i && i.text).map((i) => ({ level: i.severity === "high" ? "high" : i.severity === "low" ? "low" : "med", text: i.text }));
 
-      update({
-        ...patches,
-        renoCustom: [...(prop.renoCustom || []), ...newCustom],
+      // merge into the property as it is NOW (keeps anything ticked while the AI was reading)
+      update((cur) => ({
+        renovations: { ...(cur.renovations || {}), ...addReno },
+        environment: { ...(cur.environment || {}), ...addEnv },
+        criteriaCheck: { ...(cur.criteriaCheck || {}), ...addCrit },
+        renoCustom: [...(cur.renoCustom || []), ...newCustom],
         insights, // consumed by valuate → red flags
-        adjustments: [...(prop.adjustments || []), { id: uid(), source: raw, status: "logged", kind: "usd", amt: 0, matched, unplaced: matched.length === 0 }],
-      });
+        adjustments: [...(cur.adjustments || []), { id: uid(), source: raw, status: "logged", kind: "usd", amt: 0, matched, unplaced: matched.length === 0 }],
+      }));
       setDraft("");
       setAiMsg({ ok: `Interpreted: ${matched.length} item(s)${insights.length ? `, ${insights.length} insight(s) added to red flags` : ""}.` });
     } catch (err) {
       setAiMsg({ err: "Couldn't interpret with AI . Your note was still saved — mark the panels manually." });
-      update({ adjustments: [...(prop.adjustments || []), { id: uid(), source: raw, status: "logged", kind: "usd", amt: 0, matched: [], unplaced: true }] });
+      update((cur) => ({ adjustments: [...(cur.adjustments || []), { id: uid(), source: raw, status: "logged", kind: "usd", amt: 0, matched: [], unplaced: true }] }));
       setDraft("");
     } finally { setInterpreting(false); }
   };
@@ -3032,6 +3049,16 @@ function RenoCustom({ prop, update }) {
   );
 }
 
+// $660,712 -> $660.7K (keeps the table tight)
+function kfmt(v) { return v == null || !isFinite(v) ? "—" : Math.abs(v) >= 1000 ? `$${(v / 1000).toFixed(1)}K` : `$${Math.round(v)}`; }
+
+// "07/27/2026" -> "07/27/26"; falls back to the sale year when only that is known
+function shortDate(d, year) {
+  const m = String(d || "").match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m) return `${m[1].padStart(2, "0")}/${m[2].padStart(2, "0")}/${m[3].slice(2)}`;
+  return d || (year ? String(year) : "—");
+}
+
 function CompAnalysisTab({ prop, update, rates, pool }) {
   const [geoReply, setGeoReply] = useState("");
   const [msg, setMsg] = useState(null);
@@ -3120,18 +3147,19 @@ ${addr || "(enter the property address first)"}`;
       {analysis && analysis.scored.length > 0 && (
         <div style={{ overflowX: "auto" }}>
           <div style={{ fontSize: 11, letterSpacing: 0.5, textTransform: "uppercase", color: C.sub, marginBottom: 6, fontWeight: 600 }}>Comps being evaluated ({analysis.included.length} used / {analysis.scored.length - analysis.included.length} excluded)</div>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5, minWidth: 560 }}>
-            <thead><tr style={{ borderBottom: `2px solid ${C.ink}` }}>{["","Comp","Sold (adj)","Dist","Sqft","Adjusted","Score"].map((h)=>(<th key={h} style={{ textAlign: h==="Comp"?"left":"right", padding:"6px", color:C.sub, fontWeight:600, whiteSpace:"nowrap" }}>{h}</th>))}</tr></thead>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 10.5, lineHeight: 1.25 }}>
+            <thead><tr style={{ borderBottom: `2px solid ${C.ink}` }}>{["","Comp","Sold","Price adj","Dist","Sqft","Adjusted","Score"].map((h)=>(<th key={h} style={{ textAlign: h==="Comp"?"left":"right", padding:"5px 3px", color:C.sub, fontWeight:600, whiteSpace:"nowrap", fontSize:10.5 }}>{h}</th>))}</tr></thead>
             <tbody>
               {analysis.scored.filter((c)=>!c.excluded || (c.dist!=null && c.dist<=radius*1.5)).sort((a,b)=>(b.excluded===a.excluded? b.score-a.score : a.excluded?1:-1)).slice(0,30).map((c)=>(
                 <tr key={c.id} style={{ borderBottom: `1px solid ${C.line}`, opacity: c.excluded?0.45:1 }}>
-                  <td style={{ textAlign:"center", padding:"6px 4px" }}><span style={{ display:"inline-block", width:8, height:8, borderRadius:"50%", background: c.excluded?C.line:C.good }} /></td>
-                  <td style={{ padding:"6px", maxWidth:170, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{c.address||"(no addr)"}{c.glaCapped && <span title="GLA adjustment hit the cap" style={{ color:C.med, fontSize:10 }}> ⊘</span>}{c.overSqftTol && <span title="excluded: over sqft tolerance" style={{ color:C.bad, fontSize:10 }}> ↔</span>}{c.tooOld && <span title="excluded: outside sold-date window" style={{ color:C.bad, fontSize:10 }}> ⏱</span>}{c.flags.length>0 && !c.overSqftTol && !c.tooOld && <span style={{ color:C.bad, fontSize:10 }}> ⚑</span>}</td>
-                  <td style={{ textAlign:"right", padding:"6px", whiteSpace:"nowrap" }}>{fmt(c.priceAdj)}</td>
-                  <td style={{ textAlign:"right", padding:"6px" }}>{c.dist!=null?c.dist.toFixed(2):"—"}</td>
-                  <td style={{ textAlign:"right", padding:"6px", color: c.overSqftTol?C.bad:C.ink }}>{c.sqft && c.sqft.toLocaleString()}</td>
-                  <td style={{ textAlign:"right", padding:"6px", fontWeight:700, whiteSpace:"nowrap" }}>{fmt(c.adjustedValue)}</td>
-                  <td style={{ textAlign:"right", padding:"6px", fontWeight:700, color: c.score>=80?C.good:c.score>=50?C.med:C.bad }}>{c.excluded?"—":c.score}</td>
+                  <td style={{ textAlign:"center", padding:"5px 0 5px 2px", width:10 }}><span style={{ display:"inline-block", width:8, height:8, borderRadius:"50%", background: c.excluded?C.line:C.good }} /></td>
+                  <td style={{ padding:"5px 3px", maxWidth:"clamp(62px,16vw,190px)", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{c.address||"(no addr)"}{c.glaCapped && <span title="GLA adjustment hit the cap" style={{ color:C.med, fontSize:10 }}> ⊘</span>}{c.overSqftTol && <span title="excluded: over sqft tolerance" style={{ color:C.bad, fontSize:10 }}> ↔</span>}{c.tooOld && <span title="excluded: outside sold-date window" style={{ color:C.bad, fontSize:10 }}> ⏱</span>}{c.flags.length>0 && !c.overSqftTol && !c.tooOld && <span style={{ color:C.bad, fontSize:10 }}> ⚑</span>}</td>
+                  <td style={{ textAlign:"right", padding:"5px 3px", whiteSpace:"nowrap" }} title={c.soldDate||""}>{shortDate(c.soldDate, c.saleYear)}</td>
+                  <td style={{ textAlign:"right", padding:"5px 3px", whiteSpace:"nowrap" }}>{kfmt(c.priceAdj)}</td>
+                  <td style={{ textAlign:"right", padding:"5px 3px", whiteSpace:"nowrap" }}>{c.dist!=null?c.dist.toFixed(2):"—"}</td>
+                  <td style={{ textAlign:"right", padding:"5px 3px", whiteSpace:"nowrap", color: c.overSqftTol?C.bad:C.ink }}>{c.sqft && c.sqft.toLocaleString()}</td>
+                  <td style={{ textAlign:"right", padding:"5px 3px", fontWeight:700, whiteSpace:"nowrap" }}>{kfmt(c.adjustedValue)}</td>
+                  <td style={{ textAlign:"right", padding:"5px 3px", fontWeight:700, whiteSpace:"nowrap", color: c.score>=80?C.good:c.score>=50?C.med:C.bad }}>{c.excluded?"—":c.score}</td>
                 </tr>
               ))}
             </tbody>
