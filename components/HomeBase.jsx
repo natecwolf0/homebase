@@ -291,7 +291,12 @@ function analyzeComps(compList, subject, radius, factors) {
     const overSqftTol = sqftDiff != null && sqftDiff > sqftTol;
     // sold-date tolerance exclusion
     const tooOld = maxMonths != null && c.monthsOld != null && c.monthsOld > maxMonths;
-    const excluded = score <= 0 || flags.length > 0 || overSqftTol || tooOld;
+    // the subject's own prior sale is never a comp (a flip's purchase price or a
+    // stale sale would skew the value either way)
+    const sk = selfKey(subject.address);
+    const isSelf = !!sk && selfKey(c.address) === sk && (c.dist == null || c.dist <= 0.15);
+    if (isSelf) flags.push("this is the subject property's own prior sale");
+    const excluded = isSelf || score <= 0 || flags.length > 0 || overSqftTol || tooOld;
     if (overSqftTol) flags.push(`${sqftDiff} sqft from subject (over ${sqftTol} tolerance)`);
     if (tooOld) flags.push(`sold ${c.monthsOld} mo ago (over ${maxMonths} mo window)`);
     // adjustment grid: bring comp toward subject
@@ -304,7 +309,7 @@ function analyzeComps(compList, subject, radius, factors) {
     const lotAdj = (subject.lot != null && c.lot != null) ? Math.round((subject.lot - c.lot) * LOT) : 0;
     const adjustedValue = c.priceAdj + glaAdj + bedAdj + bathAdj + yearAdj + lotAdj;
     const grossAdj = Math.abs(glaAdj) + Math.abs(bedAdj) + Math.abs(bathAdj) + Math.abs(yearAdj) + Math.abs(lotAdj);
-    return { ...c, flags, score, scoreLines: lines, excluded, overSqftTol, sqftDiff, tooOld, glaAdj, glaCapped, bedAdj, bathAdj, yearAdj, lotAdj, adjustedValue, grossAdj, ppsf: c.priceAdj / c.sqft };
+    return { ...c, isSelf, flags, score, scoreLines: lines, excluded, overSqftTol, sqftDiff, tooOld, glaAdj, glaCapped, bedAdj, bathAdj, yearAdj, lotAdj, adjustedValue, grossAdj, ppsf: c.priceAdj / c.sqft };
   });
 
   const included = scored.filter((c) => !c.excluded);
@@ -315,7 +320,11 @@ function analyzeComps(compList, subject, radius, factors) {
   const adjVals = included.map((c) => c.adjustedValue).sort((a, b) => a - b);
   const range = adjVals.length ? { low: adjVals[0], high: adjVals[adjVals.length - 1] } : null;
 
-  return { scored, included, weighted, range, gla, glaCap, sqftTol, maxMonths, factors: { BED, BATH, YEAR, LOT }, medPPSF, radius };
+  // most recent prior sale of the subject itself, if the pool has one
+  const selfSales = scored.filter((c) => c.isSelf).sort((a, b) => (a.monthsOld ?? 999) - (b.monthsOld ?? 999));
+  const selfSale = selfSales[0] ? { soldDate: selfSales[0].soldDate, price: selfSales[0].price, monthsOld: selfSales[0].monthsOld, address: selfSales[0].address } : null;
+
+  return { scored, included, weighted, range, selfSale, gla, glaCap, sqftTol, maxMonths, factors: { BED, BATH, YEAR, LOT }, medPPSF, radius };
 }
 
 // --- Global comp pool: read an export (coords optional), and the geocode loop ---
@@ -390,6 +399,16 @@ function normAddrKey(address, zip) {
   const name = nameParts.join(""); // collapse spaces in the name
   tail.sort();
   return `${numTok} ${name} ${tail.join(" ")}`.trim() + (zip ? "|" + String(zip).slice(0, 5) : "");
+}
+
+// Loose "is this the same house" key: street number + street name only.
+// Ignores street type, directional and city, so "26 Ridgemere Trce Street, Marietta"
+// matches the comp "26 Ridgemere Trce". Paired with a distance check when both have coords.
+function selfKey(address) {
+  const street = String(address || "").split(",")[0];
+  const k = normAddrKey(street, "");
+  const [n, name] = k.split(" ");
+  return n && name && /^\d/.test(n) ? `${n} ${name}` : null;
 }
 
 // Merge a freshly-read batch of comps INTO an existing pool.
@@ -1189,6 +1208,9 @@ function monthlyPayment(prop, rates) {
   return { asking, down, downPct, loan, apr, termYrs, pi, taxMo, hoaMo, pmiMo, insMo, total, taxIsEstimated: annualTax == null, hasHoa: hoa != null && hoa > 0, usesCash: cash != null };
 }
 
+// a prior sale of the subject within this many months auto-ticks "Flip signals"
+const FLIP_WINDOW_MO = 24;
+
 function valuate(prop, rates, pool) {
   const subjectSqft = num(prop.sqft);
 
@@ -1198,7 +1220,7 @@ function valuate(prop, rates, pool) {
   const poolSubject = {
     sqft: subjectSqft, beds: num(prop.beds), baths: num(prop.baths),
     yearBuilt: num(prop.yearBuilt), lot: num(prop.lot),
-    lat: num(ca.lat), lng: num(ca.lng),
+    lat: num(ca.lat), lng: num(ca.lng), address: prop.address,
   };
   const caFactors = { sqftTol: rates.defaults?.sqftTol ?? 500, maxMonths: rates.defaults?.maxMonths, glaPct: rates.defaults?.glaPct, glaOverride: rates.defaults?.glaOverride, bed: rates.defaults?.bedAdj, bath: rates.defaults?.bathAdj, year: rates.defaults?.yearAdj, lot: rates.defaults?.lotAdj, ...(ca.factors || {}) };
   const poolAnalysis = (pool && (pool.comps || []).length)
@@ -1296,6 +1318,12 @@ function valuate(prop, rates, pool) {
   if (prop.relisted)
     flags.push({ level: "med", text: `Withdrawn & relisted — applied a ${relistPct}% haircut (${fmt(relistUsd)}). DOM clock may have been reset; if it's not a market trick, untick it on the Facts tab.` });
 
+  const selfSale = poolAnalysis?.selfSale || null;
+  if (selfSale) {
+    const mk = asking && selfSale.price ? Math.round((asking / selfSale.price - 1) * 100) : null;
+    flags.push({ level: selfSale.monthsOld != null && selfSale.monthsOld <= FLIP_WINDOW_MO ? "high" : "med",
+      text: `This house is in the comp pool: sold ${selfSale.soldDate || "?"} for ${fmt(selfSale.price)}${selfSale.monthsOld != null ? ` (${selfSale.monthsOld} mo ago)` : ""}${mk != null ? `, ${mk >= 0 ? "+" : ""}${mk}% to today's ask` : ""}. Excluded from its own comps.` });
+  }
   if (prop.flipSignals)
     flags.push({ level: "high", text: `Flip signals — applied a ${flipPct}% discount (${fmt(flipUsd)}). You're at risk of paying renovated prices for cosmetic-over-old-bones. Scrutinize what's behind the finishes; verify permits and last sale date.` });
 
@@ -1326,7 +1354,7 @@ function valuate(prop, rates, pool) {
   }
 
   return {
-    adjComps, ppsfMedian, low, likely, high, poolAnalysis,
+    adjComps, ppsfMedian, low, likely, high, poolAnalysis, selfSale,
     reno, env, baseLikely, fairLow, fairLikely, fairHigh,
     flipPct, relistPct, flipUsd, relistUsd,
     payment: monthlyPayment(prop, rates),
@@ -2470,6 +2498,15 @@ function CompareView({ props, rates, pool, onOpen }) {
 // ------------------------------- edit view ----------------------------------
 function EditView({ prop, rates, pool, update, onBack, onDel }) {
   const v = useMemo(() => valuate(prop, rates, pool), [prop, rates, pool]);
+  // Auto-mark flip signals once when the house's own recent sale shows up in the
+  // pool. Remembers which sale it reacted to, so if you untick it, it stays off.
+  useEffect(() => {
+    const s = v.selfSale;
+    if (!s || s.monthsOld == null || s.monthsOld > FLIP_WINDOW_MO) return;
+    const key = `${s.soldDate}|${s.price}`;
+    if (prop.flipAuto === key) return;
+    update({ flipSignals: true, flipAuto: key });
+  }, [v.selfSale?.soldDate, v.selfSale?.price, prop.flipAuto]);
   const [tab, setTab] = useState("facts"); // facts | assess | companalysis
   const [showImport, setShowImport] = useState(false);
 
@@ -2546,6 +2583,14 @@ function EditView({ prop, rates, pool, update, onBack, onDel }) {
                 <input type="checkbox" checked={!!prop.flipSignals} onChange={(e) => update({ flipSignals: e.target.checked })} /> Flip signals
               </label>
             </div>
+            {v.selfSale && (
+              <div style={{ fontSize: 11.5, marginTop: 8, lineHeight: 1.5, padding: "8px 10px", borderRadius: 7, background: "#fdf3e7", border: `1px solid ${C.med}` }}>
+                <strong>Prior sale found in comps:</strong> {v.selfSale.soldDate || "date unknown"} for {fmt(v.selfSale.price)}
+                {v.selfSale.monthsOld != null && <> ({v.selfSale.monthsOld} mo ago)</>}
+                {num(prop.asking) && v.selfSale.price ? <> · ask is {Math.round((num(prop.asking) / v.selfSale.price - 1) * 100)}% above it</> : null}.
+                {" "}Excluded from this home's comps.{v.selfSale.monthsOld != null && v.selfSale.monthsOld <= FLIP_WINDOW_MO ? " Flip signals auto-ticked (sale within 24 mo)." : " Older than 24 mo, so flip wasn't auto-ticked."}
+              </div>
+            )}
             <div style={{ fontSize: 11, color: C.sub, marginTop: 10, lineHeight: 1.5, background: C.paper, padding: "8px 10px", borderRadius: 7 }}>
               <strong>Flip check (manual):</strong> pull the last sale date & price from county records — a resale within ~12 months with a big markup and cosmetic-only permits is the tell. Street View can't be auto-scanned, but eyeball it yourself for dumpsters, staging vans, or brand-new everything over old bones.
             </div>
@@ -3067,14 +3112,14 @@ function CompAnalysisTab({ prop, update, rates, pool }) {
   const subject = {
     sqft: num(prop.sqft), beds: num(prop.beds), baths: num(prop.baths),
     yearBuilt: num(prop.yearBuilt), lot: num(prop.lot),
-    lat: num(ca.lat), lng: num(ca.lng),
+    lat: num(ca.lat), lng: num(ca.lng), address: prop.address,
   };
   const setCA = (patch) => update({ compAnalysis: { ...ca, ...patch } });
   const poolComps = useMemo(() => poolCompsForProperty(pool || { comps: [] }), [pool]);
   const caFactors = { sqftTol: rates.defaults?.sqftTol ?? 500, maxMonths: rates.defaults?.maxMonths, glaPct: rates.defaults?.glaPct, glaOverride: rates.defaults?.glaOverride, bed: rates.defaults?.bedAdj, bath: rates.defaults?.bathAdj, year: rates.defaults?.yearAdj, lot: rates.defaults?.lotAdj, ...(ca.factors || {}) };
   const analysis = useMemo(
     () => analyzeComps(poolComps, subject, radius, caFactors),
-    [poolComps, subject.sqft, subject.beds, subject.baths, subject.yearBuilt, subject.lot, subject.lat, subject.lng, radius, ca.factors]
+    [poolComps, subject.address, subject.sqft, subject.beds, subject.baths, subject.yearBuilt, subject.lot, subject.lat, subject.lng, radius, ca.factors]
   );
   const geoMissing = subject.lat == null || subject.lng == null;
   const addr = prop.address || "";
@@ -3150,10 +3195,10 @@ ${addr || "(enter the property address first)"}`;
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 10.5, lineHeight: 1.25 }}>
             <thead><tr style={{ borderBottom: `2px solid ${C.ink}` }}>{["","Comp","Sold","Price adj","Dist","Sqft","Adjusted","Score"].map((h)=>(<th key={h} style={{ textAlign: h==="Comp"?"left":"right", padding:"5px 3px", color:C.sub, fontWeight:600, whiteSpace:"nowrap", fontSize:10.5 }}>{h}</th>))}</tr></thead>
             <tbody>
-              {analysis.scored.filter((c)=>!c.excluded || (c.dist!=null && c.dist<=radius*1.5)).sort((a,b)=>(b.excluded===a.excluded? b.score-a.score : a.excluded?1:-1)).slice(0,30).map((c)=>(
+              {analysis.scored.filter((c)=>!c.excluded || (c.dist!=null && c.dist<=radius*1.5)).sort((a,b)=>(a.isSelf!==b.isSelf ? (a.isSelf?-1:1) : b.excluded===a.excluded? b.score-a.score : a.excluded?1:-1)).slice(0,30).map((c)=>(
                 <tr key={c.id} style={{ borderBottom: `1px solid ${C.line}`, opacity: c.excluded?0.45:1 }}>
                   <td style={{ textAlign:"center", padding:"5px 0 5px 2px", width:10 }}><span style={{ display:"inline-block", width:8, height:8, borderRadius:"50%", background: c.excluded?C.line:C.good }} /></td>
-                  <td style={{ padding:"5px 3px", maxWidth:"clamp(62px,16vw,190px)", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{c.address||"(no addr)"}{c.glaCapped && <span title="GLA adjustment hit the cap" style={{ color:C.med, fontSize:10 }}> ⊘</span>}{c.overSqftTol && <span title="excluded: over sqft tolerance" style={{ color:C.bad, fontSize:10 }}> ↔</span>}{c.tooOld && <span title="excluded: outside sold-date window" style={{ color:C.bad, fontSize:10 }}> ⏱</span>}{c.flags.length>0 && !c.overSqftTol && !c.tooOld && <span style={{ color:C.bad, fontSize:10 }}> ⚑</span>}</td>
+                  <td style={{ padding:"5px 3px", maxWidth:"clamp(62px,16vw,190px)", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{c.isSelf && <span title="this is the house you're evaluating: its own prior sale, excluded" style={{ color:C.med, fontWeight:700, fontSize:10 }}>⌂ </span>}{c.address||"(no addr)"}{c.glaCapped && <span title="GLA adjustment hit the cap" style={{ color:C.med, fontSize:10 }}> ⊘</span>}{c.overSqftTol && <span title="excluded: over sqft tolerance" style={{ color:C.bad, fontSize:10 }}> ↔</span>}{c.tooOld && <span title="excluded: outside sold-date window" style={{ color:C.bad, fontSize:10 }}> ⏱</span>}{c.flags.length>0 && !c.isSelf && !c.overSqftTol && !c.tooOld && <span style={{ color:C.bad, fontSize:10 }}> ⚑</span>}</td>
                   <td style={{ textAlign:"right", padding:"5px 3px", whiteSpace:"nowrap" }} title={c.soldDate||""}>{shortDate(c.soldDate, c.saleYear)}</td>
                   <td style={{ textAlign:"right", padding:"5px 3px", whiteSpace:"nowrap" }}>{kfmt(c.priceAdj)}</td>
                   <td style={{ textAlign:"right", padding:"5px 3px", whiteSpace:"nowrap" }}>{c.dist!=null?c.dist.toFixed(2):"—"}</td>
