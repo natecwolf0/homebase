@@ -293,8 +293,10 @@ function analyzeComps(compList, subject, radius, factors) {
     const tooOld = maxMonths != null && c.monthsOld != null && c.monthsOld > maxMonths;
     // the subject's own prior sale is never a comp (a flip's purchase price or a
     // stale sale would skew the value either way)
+    // Same house only if ALL three hold: same street number, same first word of the
+    // street name, and under 0.1 mi apart (so both need coordinates).
     const sk = selfKey(subject.address);
-    const isSelf = !!sk && selfKey(c.address) === sk && (c.dist == null || c.dist <= 0.15);
+    const isSelf = !!sk && selfKey(c.address) === sk && c.dist != null && c.dist < 0.1;
     if (isSelf) flags.push("this is the subject property's own prior sale");
     const excluded = isSelf || score <= 0 || flags.length > 0 || overSqftTol || tooOld;
     if (overSqftTol) flags.push(`${sqftDiff} sqft from subject (over ${sqftTol} tolerance)`);
@@ -401,14 +403,16 @@ function normAddrKey(address, zip) {
   return `${numTok} ${name} ${tail.join(" ")}`.trim() + (zip ? "|" + String(zip).slice(0, 5) : "");
 }
 
-// Loose "is this the same house" key: street number + street name only.
-// Ignores street type, directional and city, so "26 Ridgemere Trce Street, Marietta"
-// matches the comp "26 Ridgemere Trce". Paired with a distance check when both have coords.
+// "Is this the same house" key: street number + FIRST word of the street name.
+// "3475 Sheridan Chase SE, Marietta" -> "3475 sheridan"; "253 Sheridan Court" -> "253 sheridan".
+// A leading directional is skipped ("172 N Mill Rd" -> "172 mill"). Used with a < 0.1 mi check.
 function selfKey(address) {
-  const street = String(address || "").split(",")[0];
-  const k = normAddrKey(street, "");
-  const [n, name] = k.split(" ");
-  return n && name && /^\d/.test(n) ? `${n} ${name}` : null;
+  const street = String(address || "").split(",")[0].toLowerCase().replace(/[.#]/g, " ");
+  const t = street.split(/\s+/).filter(Boolean);
+  if (!t.length || !/^\d/.test(t[0])) return null;
+  let i = 1;
+  if (t[i] && (DIRECTIONALS[t[i]] || Object.values(DIRECTIONALS).includes(t[i]))) i++;
+  return t[i] ? `${t[0]} ${t[i]}` : null;
 }
 
 // Merge a freshly-read batch of comps INTO an existing pool.
