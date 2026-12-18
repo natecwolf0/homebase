@@ -1,7 +1,7 @@
 "use client";
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { C, TIER } from "../lib/theme";
-import { CommuteCtx, useCommute, CommuteView, CommuteHeaderLine, CompareCommuteRows, CompareCommuteMap, LocationCard, NeedsCheckBanner, propCoords, currentScore, useTiers } from "./Commute";
+import { CommuteCtx, useCommute, CommuteView, CommuteHeaderLine, CompareCommuteRows, CompareCommuteMap, LocationCard, NeedsCheckBanner, PropertyCommuteTab, propCoords, currentScore, useTiers } from "./Commute";
 import { geocodeAddress, scoreHome } from "../lib/commuteClient";
 import { feetBetween } from "../lib/commute";
 
@@ -1704,7 +1704,7 @@ export default function App() {
           </div>
         </div>
         <div className="nav-scroll" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <NavBtn on={view === "list"} onClick={() => setView("list")}>Properties</NavBtn>
+          <NavBtn on={view === "list"} onClick={() => setView("list")}>Properties{props.length ? ` (${props.length})` : ""}</NavBtn>
           <NavBtn on={view === "pool"} onClick={() => setView("pool")}>Comp&nbsp;Pool{pool.comps.length ? ` (${pool.comps.length})` : ""}</NavBtn>
           <NavBtn on={view === "commute"} onClick={() => setView("commute")}>Commute</NavBtn>
           <NavBtn on={view === "compare"} onClick={() => setView("compare")}>Compare</NavBtn>
@@ -2679,9 +2679,9 @@ function EditView({ prop, rates, pool, update, onBack, onDel, initialTab }) {
         </div>
         {showImport && <ImportPanel prop={prop} update={update} rates={rates} onClose={() => setShowImport(false)} />}
         <NeedsCheckBanner prop={prop} onGo={() => setTab("companalysis")} />
-        <div style={{ display: "flex", gap: 6, marginBottom: 16, borderBottom: `1px solid ${C.line}` }}>
-          {[["facts", "Facts"], ["assess", "Assessment"], ["companalysis", "Comp Analysis"]].map(([k, l]) => (
-            <button key={k} onClick={() => setTab(k)} style={{ padding: "8px 12px", fontSize: 12.5, fontWeight: 600, cursor: "pointer", border: "none", background: "none", color: tab === k ? C.ink : C.sub, borderBottom: `2px solid ${tab === k ? C.moss : "transparent"}`, marginBottom: -1, fontFamily: "inherit" }}>{l}</button>
+        <div style={{ display: "flex", gap: 2, marginBottom: 16, borderBottom: `1px solid ${C.line}`, overflowX: "auto" }}>
+          {[["facts", "Facts"], ["assess", "Assessment"], ["commute", "Commute"], ["companalysis", "Comp Analysis"]].map(([k, l]) => (
+            <button key={k} onClick={() => setTab(k)} style={{ whiteSpace: "nowrap", flexShrink: 0, padding: "8px 10px", fontSize: 12.5, fontWeight: 600, cursor: "pointer", border: "none", background: "none", color: tab === k ? C.ink : C.sub, borderBottom: `2px solid ${tab === k ? C.moss : "transparent"}`, marginBottom: -1, fontFamily: "inherit" }}>{l}</button>
           ))}
         </div>
 
@@ -2754,6 +2754,10 @@ function EditView({ prop, rates, pool, update, onBack, onDel, initialTab }) {
 
         {tab === "assess" && (
           <AssessmentTab prop={prop} update={update} rates={rates} v={v} />
+        )}
+
+        {tab === "commute" && (
+          <PropertyCommuteTab prop={prop} onGoLocation={() => setTab("companalysis")} />
         )}
 
         {tab === "companalysis" && (

@@ -179,9 +179,11 @@ function CommuteDetail({ p, e, onOpen }) {
         </div>
       ))}
       {ANCHOR_KEYS.map((k) => <AnchorTable key={k} k={k} a={s[k]} />)}
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
-        <button onClick={() => onOpen(p.id)} style={smallBtn}>Open property</button>
-      </div>
+      {onOpen && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+          <button onClick={() => onOpen(p.id)} style={smallBtn}>Open property</button>
+        </div>
+      )}
       <div style={{ fontSize: 10.5, color: C.sub, marginTop: 8 }}>Scored {new Date(e.scoredAt).toLocaleDateString()} · Google typical weekday traffic</div>
     </div>
   );
@@ -263,6 +265,44 @@ export function HowScored() {
         <li style={li}>Stoplight colors split every scored home in HOMEBASE into best, middle and worst thirds per column, so they shift as homes are added or removed. The number is always shown.</li>
         <li style={li}>Bad-day figures are Google's pessimistic estimate of a routinely bad day, not a record of real crash days. A wreck that closes I-285 or GA-400 can run past them.</li>
       </ul>
+    </div>
+  );
+}
+
+// ---------- Commute tab inside a property ----------
+export function PropertyCommuteTab({ prop, onGoLocation }) {
+  const { commute, scoring, scoreProperty } = useCommute();
+  const tiers = useTiers();
+  const e = currentScore(prop, commute);
+  const sc = scoring[prop.id];
+  const box = { background: C.panel, border: `1px solid ${C.line}`, borderRadius: 12, padding: 16 };
+  if (!e) {
+    const coords = propCoords(prop);
+    return (
+      <div style={box}>
+        <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Commute</div>
+        <div style={{ fontSize: 12.5, color: sc?.error ? C.bad : C.sub, marginBottom: 10 }}>
+          {sc && !sc.error ? `Scoring… ${sc.done || 0}/${CALLS_PER_HOME} routes` : sc?.error ? `Scoring failed: ${sc.error}` : !coords ? (prop.coord?.status === "check" ? "Coordinates need a check before this home can be scored." : "This home needs coordinates before it can be scored.") : "Not scored yet."}
+        </div>
+        {coords && !(sc && !sc.error) && <button onClick={() => scoreProperty(prop.id)} style={smallBtn}>Score now</button>}
+        {!coords && <button onClick={onGoLocation} style={smallBtn}>Set location</button>}
+      </div>
+    );
+  }
+  const s = e.score;
+  return (
+    <div style={box}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(5,minmax(0,1fr))", gap: 6, marginBottom: 12 }}>
+        <Chip big tier={tiers.week(s.week_total)} value={s.week_total} unit="min/wk" label="Weekly" />
+        <Chip tier={tiers.pga(s.pga.avg_rt)} value={s.pga.avg_rt} label="PGA RT" />
+        <Chip tier={tiers.fs(s.fs.avg_rt)} value={s.fs.avg_rt} label="FS RT" />
+        <Chip tier={tiers.pgaw(s.pga.worst_rt)} value={s.pga.worst_rt} label="PGA worst" />
+        <Chip tier={tiers.fsw(s.fs.worst_rt)} value={s.fs.worst_rt} label="FS worst" />
+      </div>
+      <CommuteMap pins={[{ id: prop.id, lat: e.lat, lng: e.lng, fill: TIER[tiers.week(s.week_total)].fg, selected: true }]} routes={bothRoutes(s)} height={300} />
+      <Legend routesOnly />
+      <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>Colors compare this home with every scored home in HOMEBASE. Thick lines are morning trips, thin dashed lines are evening trips home.</div>
+      <div style={{ marginLeft: -12, marginRight: -12 }}><CommuteDetail p={prop} e={e} /></div>
     </div>
   );
 }
