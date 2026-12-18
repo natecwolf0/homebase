@@ -13,10 +13,12 @@
 2. Create two API keys:
    - **Server key** -> restrict to *Geocoding API* + *Routes API*. No website restriction (it's called from Vercel's servers).
    - **Browser key** -> restrict to *Maps JavaScript API*; Website restrictions:
-     `https://homebase-kappa-ashen.vercel.app/*` and `http://localhost:3000/*`
+     `https://homebase-natecwolf0.vercel.app/*`, `https://homebase-kappa-ashen.vercel.app/*` and `http://localhost:3000/*`
+     (use whichever address you actually open HOMEBASE at)
 3. Vercel -> Settings -> Environment Variables:
    - `GOOGLE_MAPS_SERVER_KEY` = server key
    - `NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY` = browser key
    Then **Redeploy** (NEXT_PUBLIC_ values are baked in at build time).
-4. In the app: Backup -> Commute setup -> 1) Run geocoding check, 2) Score unscored homes,
-   review the reference check, then 3) turn on automatic coordinates.
+4. New properties are geocoded automatically after "Read & fill with AI" and scored
+   (exact rooftop matches only; anything else is flagged "Needs check" on the property).
+   Unscored homes can be scored from the Commute tab with "Score now".

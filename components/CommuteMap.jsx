@@ -9,6 +9,13 @@ import { C } from "../lib/theme";
 
 const KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_BROWSER_KEY;
 let loader = null;
+// Google calls window.gm_authFailure when it rejects the key (wrong website
+// restriction, API not enabled, billing off). Surface that instead of a grey box.
+const authListeners = new Set();
+let authFailed = false;
+if (typeof window !== "undefined") {
+  window.gm_authFailure = () => { authFailed = true; authListeners.forEach((f) => f()); };
+}
 function loadMaps() {
   if (typeof window === "undefined") return Promise.reject(new Error("no window"));
   if (window.google?.maps?.Map) return Promise.resolve(window.google.maps);
@@ -48,6 +55,13 @@ export default function CommuteMap({ pins = [], routes = [], onSelect, height = 
   const el = useRef(null);
   const st = useRef({ map: null, overlays: [], fitted: false });
   const [err, setErr] = useState(null);
+
+  useEffect(() => {
+    const onAuth = () => setErr(`Google rejected the map key for ${window.location.host}. In Google Cloud, add https://${window.location.host}/* to the browser key's website restrictions, and check that the Maps JavaScript API is enabled.`);
+    if (authFailed) onAuth();
+    authListeners.add(onAuth);
+    return () => authListeners.delete(onAuth);
+  }, []);
 
   useEffect(() => {
     let alive = true;

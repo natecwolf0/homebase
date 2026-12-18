@@ -4,7 +4,7 @@
 // one-time Commute setup panel. Data lives in its own storage record ("commute").
 import React, { createContext, useContext, useMemo, useState } from "react";
 import { C, TIER } from "../lib/theme";
-import { ANCHORS, ANCHOR_KEYS, ROUTE_COLORS, METRICS, AM, PM, CALLS_PER_HOME, REFERENCE, makeTiers, household, fmtMin, feetBetween } from "../lib/commute";
+import { ANCHORS, ANCHOR_KEYS, ROUTE_COLORS, METRICS, CALLS_PER_HOME, makeTiers, household, fmtMin } from "../lib/commute";
 import { parseCoords, validGA } from "../lib/commuteClient";
 import CommuteMap from "./CommuteMap";
 
@@ -26,7 +26,6 @@ export function currentScore(p, commute) {
   return Math.abs(e.lat - c.lat) < 1e-6 && Math.abs(e.lng - c.lng) < 1e-6 ? e : null;
 }
 const short = (p) => String(p?.address || "Untitled").split(",")[0];
-const streetKey = (a) => String(a || "").split(",")[0].toLowerCase().replace(/\b(street|st|drive|dr|lane|ln|road|rd|court|ct|circle|cir|trace|trce|place|pl|way|close|ne|nw|se|sw|n|s|e|w)\b/g, "").replace(/[^a-z0-9]/g, "");
 
 export function useTiers() {
   const { props, commute } = useCommute();
@@ -431,129 +430,7 @@ export function NeedsCheckBanner({ prop, onGo }) {
   );
 }
 
-// ---------- One-time setup panel (Backup page) ----------
-export function CommuteSetupPanel() {
-  const { props, commute, commitCommute, scoring, scoreProperty, geocodeOnly, autoCoords, setAutoCoords } = useCommute();
-  const [geoBusy, setGeoBusy] = useState(false);
-  const [geoProg, setGeoProg] = useState("");
-  const [scoreBusy, setScoreBusy] = useState(false);
-  const [scoreProg, setScoreProg] = useState("");
-  const report = commute?.meta?.geoReport;
-
-  const runGeo = async () => {
-    setGeoBusy(true);
-    const rows = [];
-    const list = props.filter((p) => p.address);
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i];
-      setGeoProg(`${i + 1} / ${list.length}`);
-      const mine = propCoords(p);
-      try {
-        const g = await geocodeOnly(p.address);
-        const ft = mine && g.lat != null ? Math.round(feetBetween(mine.lat, mine.lng, g.lat, g.lng)) : null;
-        const reasons = [...(g.reasons || [])];
-        if (ft != null && ft > 150) reasons.push(`${ft} ft from your pin`);
-        if (!mine) reasons.push("no manual coordinates to compare");
-        rows.push({ id: p.id, address: p.address, mine, geo: g.lat != null ? { lat: g.lat, lng: g.lng } : null, ft, locationType: g.locationType || null, matched: g.matchedAddress || null, pass: !!g.autoAccept && ft != null && ft <= 150, reasons });
-      } catch (e) {
-        rows.push({ id: p.id, address: p.address, mine, geo: null, ft: null, locationType: null, pass: false, reasons: [e.message] });
-      }
-    }
-    commitCommute((c) => ({ ...c, meta: { ...(c.meta || {}), geoReport: { at: new Date().toISOString(), rows } } }));
-    setGeoBusy(false); setGeoProg("");
-  };
-
-  const runScore = async (onlyMissing) => {
-    setScoreBusy(true);
-    const list = props.filter((p) => propCoords(p) && (!onlyMissing || !currentScore(p, commute)));
-    let ok = 0, bad = 0;
-    for (let i = 0; i < list.length; i++) {
-      setScoreProg(`${i + 1} / ${list.length}: ${short(list[i])}`);
-      const r = await scoreProperty(list[i].id, { force: !onlyMissing });
-      if (r) ok++; else bad++;
-    }
-    setScoreBusy(false); setScoreProg(`Done: ${ok} scored${bad ? `, ${bad} failed (see Commute tab)` : ""}.`);
-  };
-
-  // reference check
-  const refRows = REFERENCE.map(([addr, wk, pga, fs, pgaw, fsw]) => {
-    const p = props.find((x) => streetKey(x.address) === streetKey(addr));
-    const e = p && currentScore(p, commute);
-    if (!p) return { addr, missing: "not in HOMEBASE" };
-    if (!e) return { addr, missing: "not scored yet" };
-    const s = e.score;
-    const got = [s.week_total, s.pga.avg_rt, s.fs.avg_rt, s.pga.worst_rt, s.fs.worst_rt];
-    const ref = [wk, pga, fs, pgaw, fsw];
-    const diffs = got.map((g, i) => Math.round(g - ref[i]));
-    return { addr, got, ref, diffs, off: diffs.some((d) => Math.abs(d) > 3) };
-  });
-  const th = { textAlign: "right", padding: "5px 4px", fontSize: 10.5, color: C.sub, fontWeight: 600, borderBottom: `1px solid ${C.ink}`, whiteSpace: "nowrap" };
-  const td = { textAlign: "right", padding: "5px 4px", borderBottom: `1px solid ${C.line}`, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" };
-  const nScored = props.filter((p) => currentScore(p, commute)).length;
-
-  return (
-    <div style={{ background: C.panel, border: `1px solid ${C.line}`, borderRadius: 12, padding: 16, marginTop: 16 }}>
-      <h3 style={{ fontFamily: "'Fraunces', serif", fontSize: 17, fontWeight: 600, margin: "0 0 4px" }}>Commute setup</h3>
-      <p style={{ fontSize: 12, color: C.sub, margin: "0 0 12px", lineHeight: 1.5 }}>One-time load. Step 1 checks Google's geocoding against your own coordinates without changing them. Step 2 scores every property on its current coordinates ({CALLS_PER_HOME} Google calls per home). Step 3 turns on automatic coordinates for new properties.</p>
-
-      <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>1 · Geocoding check</div>
-      <button onClick={runGeo} disabled={geoBusy} style={primaryBtn(geoBusy)}>{geoBusy ? `Checking ${geoProg}…` : report ? "Re-run geocoding check" : "Run geocoding check"}</button>
-      {report && (
-        <div style={{ overflowX: "auto", marginTop: 10 }}>
-          <div style={{ fontSize: 11, color: C.sub, marginBottom: 4 }}>{report.rows.filter((r) => r.pass).length} of {report.rows.length} pass · run {new Date(report.at).toLocaleString()}</div>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
-            <thead><tr><th style={{ ...th, textAlign: "left" }}>Property</th><th style={th}>My coords</th><th style={th}>Geocoded</th><th style={th}>Feet</th><th style={th}>Type</th><th style={th}>Result</th></tr></thead>
-            <tbody>
-              {report.rows.map((r) => (
-                <tr key={r.id}>
-                  <td style={{ ...td, textAlign: "left", maxWidth: 150, overflow: "hidden", textOverflow: "ellipsis" }} title={r.address}>{short(r)}</td>
-                  <td style={td}>{r.mine ? `${r.mine.lat.toFixed(5)}, ${r.mine.lng.toFixed(5)}` : "—"}</td>
-                  <td style={td}>{r.geo ? `${r.geo.lat.toFixed(5)}, ${r.geo.lng.toFixed(5)}` : "—"}</td>
-                  <td style={td}>{r.ft ?? "—"}</td>
-                  <td style={td}>{r.locationType || "—"}</td>
-                  <td style={{ ...td, color: r.pass ? C.good : C.bad, fontWeight: 700 }} title={(r.reasons || []).join("; ")}>{r.pass ? "Pass" : "Fail"}{!r.pass && r.reasons?.length ? <span style={{ fontWeight: 400, color: C.sub }}> · {r.reasons[0]}</span> : null}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      <div style={{ fontWeight: 600, fontSize: 13, margin: "16px 0 6px" }}>2 · Score commutes <span style={{ fontWeight: 400, color: C.sub }}>({nScored} of {props.length} scored)</span></div>
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        <button onClick={() => runScore(true)} disabled={scoreBusy} style={primaryBtn(scoreBusy)}>{scoreBusy ? "Scoring…" : "Score unscored homes"}</button>
-        <button onClick={() => runScore(false)} disabled={scoreBusy} style={smallBtn}>Re-score all</button>
-      </div>
-      {scoreProg && <div style={{ fontSize: 11.5, color: C.sub, marginTop: 6 }}>{scoreProg}</div>}
-
-      <div style={{ fontWeight: 600, fontSize: 13, margin: "16px 0 6px" }}>Check against your earlier commute tool (±3 min)</div>
-      <div style={{ overflowX: "auto" }}>
-        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
-          <thead><tr><th style={{ ...th, textAlign: "left" }}>Address</th><th style={th}>Weekly</th><th style={th}>PGA RT</th><th style={th}>FS RT</th><th style={th}>PGA worst</th><th style={th}>FS worst</th></tr></thead>
-          <tbody>
-            {refRows.map((r) => (
-              <tr key={r.addr}>
-                <td style={{ ...td, textAlign: "left" }}>{r.addr}{r.off && <b style={{ color: C.bad }}> ⚑</b>}</td>
-                {r.missing ? <td colSpan={5} style={{ ...td, textAlign: "left", color: C.sub }}>{r.missing}</td>
-                  : r.got.map((g, i) => <td key={i} style={{ ...td, color: Math.abs(r.diffs[i]) > 3 ? C.bad : C.ink }} title={`reference ${r.ref[i]}`}>{Math.round(g)} <span style={{ color: C.sub, fontSize: 10 }}>({r.diffs[i] >= 0 ? "+" : ""}{r.diffs[i]})</span></td>)}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <div style={{ fontSize: 10.5, color: C.sub, marginTop: 4 }}>Numbers in brackets are the difference from the reference. Red = more than 3 min off.</div>
-
-      <div style={{ fontWeight: 600, fontSize: 13, margin: "16px 0 6px" }}>3 · Automatic coordinates for new properties</div>
-      <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12.5, cursor: "pointer" }}>
-        <input type="checkbox" checked={!!autoCoords} onChange={(e) => setAutoCoords(e.target.checked)} />
-        Geocode new properties after "Read &amp; fill with AI" (auto-accept only exact rooftop matches)
-      </label>
-    </div>
-  );
-}
-
 // ---------- shared styles ----------
 const smallBtn = { padding: "6px 11px", fontSize: 12, fontWeight: 600, cursor: "pointer", border: `1px solid ${C.line}`, borderRadius: 7, background: C.panel, color: C.ink, fontFamily: "inherit", whiteSpace: "nowrap" };
 const linkBtn = { background: "none", border: "none", color: C.moss, cursor: "pointer", fontSize: 12, fontWeight: 600, padding: 0, fontFamily: "inherit" };
 const selectStyle = { padding: "7px 9px", border: `1px solid ${C.line}`, borderRadius: 7, fontSize: 12.5, fontFamily: "inherit", background: C.panel };
-const primaryBtn = (busy) => ({ padding: "8px 14px", fontSize: 12.5, fontWeight: 600, cursor: busy ? "wait" : "pointer", border: "none", borderRadius: 7, background: C.moss, color: "#fff", opacity: busy ? 0.7 : 1, fontFamily: "inherit" });

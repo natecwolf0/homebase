@@ -1,7 +1,7 @@
 "use client";
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import { C } from "../lib/theme";
-import { CommuteCtx, useCommute, CommuteView, CommuteHeaderLine, CompareCommuteRows, CompareCommuteMap, LocationCard, NeedsCheckBanner, CommuteSetupPanel, propCoords, currentScore } from "./Commute";
+import { C, TIER } from "../lib/theme";
+import { CommuteCtx, useCommute, CommuteView, CommuteHeaderLine, CompareCommuteRows, CompareCommuteMap, LocationCard, NeedsCheckBanner, propCoords, currentScore, useTiers } from "./Commute";
 import { geocodeAddress, scoreHome } from "../lib/commuteClient";
 import { feetBetween } from "../lib/commute";
 
@@ -269,7 +269,14 @@ function scoreComp(comp, subject, radius) {
 
 // Full pipeline: screen, score, adjustment grid, weighted reconciliation.
 function analyzeComps(compList, subject, radius, factors) {
-  const comps = (compList || []).filter((c) => c.include !== false && num(c.price) && num(c.sqft)).map((c) => ({ ...c }));
+  // Months since sale is recomputed from the sold date on every run. (It used to be
+  // stored when the comp was imported and never aged, so old sales slipped past
+  // the "sold within" window.)
+  const comps = (compList || []).filter((c) => c.include !== false && num(c.price) && num(c.sqft)).map((c) => {
+    const d = c.soldDate ? new Date(c.soldDate) : null;
+    const ok = d && !isNaN(d);
+    return { ...c, soldAt: ok ? d.getTime() : null, monthsOld: ok ? monthsSince(c.soldDate) : c.monthsOld };
+  });
   if (!comps.length) return null;
 
   // distance
@@ -294,7 +301,9 @@ function analyzeComps(compList, subject, radius, factors) {
     const sqftDiff = (subject.sqft && c.sqft) ? Math.abs(subject.sqft - c.sqft) : null;
     const overSqftTol = sqftDiff != null && sqftDiff > sqftTol;
     // sold-date tolerance exclusion
-    const tooOld = maxMonths != null && c.monthsOld != null && c.monthsOld > maxMonths;
+    // exact calendar window: sold before (today − N months) is out
+    const cutoff = maxMonths != null ? (() => { const t = new Date(); t.setMonth(t.getMonth() - maxMonths); return t.getTime(); })() : null;
+    const tooOld = cutoff != null && (c.soldAt != null ? c.soldAt < cutoff : c.monthsOld != null && c.monthsOld > maxMonths);
     // the subject's own prior sale is never a comp (a flip's purchase price or a
     // stale sale would skew the value either way)
     // Same house only if ALL three hold: same street number, same first word of the
@@ -304,7 +313,7 @@ function analyzeComps(compList, subject, radius, factors) {
     if (isSelf) flags.push("this is the subject property's own prior sale");
     const excluded = isSelf || score <= 0 || flags.length > 0 || overSqftTol || tooOld;
     if (overSqftTol) flags.push(`${sqftDiff} sqft from subject (over ${sqftTol} tolerance)`);
-    if (tooOld) flags.push(`sold ${c.monthsOld} mo ago (over ${maxMonths} mo window)`);
+    if (tooOld) flags.push(`sold ${c.soldDate || `${c.monthsOld} mo ago`} (before the ${maxMonths}-month window)`);
     // adjustment grid: bring comp toward subject
     let glaAdjRaw = subject.sqft && c.sqft ? Math.round((subject.sqft - c.sqft) * gla.value) : 0;
     const glaCapped = Math.abs(glaAdjRaw) > glaCap;
@@ -1476,7 +1485,7 @@ export default function App() {
   useEffect(() => {
     (async () => {
       const [p, r, poolRes, cm] = await Promise.all([loadProps(), loadRates(), loadPoolWithRecovery(), loadCommute()]);
-      setCommute(cm && typeof cm === "object" ? { homes: cm.homes || {}, meta: cm.meta || {} } : { homes: {}, meta: {} });
+      setCommute(cm && typeof cm === "object" ? { homes: cm.homes || {}, meta: {} } : { homes: {}, meta: {} });
       setProps(p);
       setRates(r);
       setPool(poolRes.pool);
@@ -1540,7 +1549,6 @@ export default function App() {
   // Latest values for async work (scoring takes ~20–40 s per home).
   const propsRef = useRef(props); propsRef.current = props;
   const commuteRef = useRef(commute); commuteRef.current = commute;
-  const ratesRef = useRef(rates); ratesRef.current = rates;
   const chain = useRef(Promise.resolve());
   const timers = useRef({});
 
@@ -1607,9 +1615,8 @@ export default function App() {
     return { message: "Google's match wasn't exact enough to accept automatically. Review it above." };
   }, [applyPatch]);
 
-  // After "Read & fill with AI": auto-geocode new properties (when turned on in Commute setup).
+  // After "Read & fill with AI": auto-geocode new properties that have no coordinates.
   const autoLocate = useCallback((id, address) => {
-    if (!ratesRef.current?.commuteSetup?.autoCoords) return;
     setTimeout(() => {
       const p = propsRef.current.find((x) => x.id === id);
       if (!p || propCoords(p) || p.coord?.source === "manual" || p.coord?.status === "check") return;
@@ -1618,10 +1625,8 @@ export default function App() {
   }, [geocodeFor]);
 
   const commuteCtx = useMemo(() => ({
-    props, commute, commitCommute, scoring, scoreProperty, geocodeFor, autoLocate, geocodeOnly: geocodeAddress,
-    autoCoords: !!rates.commuteSetup?.autoCoords,
-    setAutoCoords: (on) => commitRates((r) => ({ ...r, commuteSetup: { ...(r.commuteSetup || {}), autoCoords: !!on } })),
-  }), [props, commute, commitCommute, scoring, scoreProperty, geocodeFor, autoLocate, rates.commuteSetup, commitRates]);
+    props, commute, commitCommute, scoring, scoreProperty, geocodeFor, autoLocate,
+  }), [props, commute, commitCommute, scoring, scoreProperty, geocodeFor, autoLocate]);
 
   const openProp = (id, tab) => { setActiveId(id); setEditTab(tab || "facts"); setView("edit"); };
 
@@ -2162,7 +2167,6 @@ function BackupView({ props, rates, pool, setProps, setRates, setPool }) {
       </div>
 
       {status && <div style={{ marginTop: 14, fontSize: 12.5, color: C.moss, background: C.mossLt, padding: "9px 12px", borderRadius: 8, lineHeight: 1.5 }}>{status}</div>}
-      <CommuteSetupPanel />
     </div>
   );
 }
@@ -2175,7 +2179,9 @@ function ListView({ props, rates, pool, onOpen, onNew, onDel }) {
   const [onlyWithFair, setOnlyWithFair] = useState(false); // has a computed fair value
   const [onlyUnderAsk, setOnlyUnderAsk] = useState(false); // asking at/under fair value
 
-  const rows = props.map((p) => ({ p, v: valuate(p, rates, pool) }));
+  const { commute } = useCommute();
+  const tiers = useTiers();
+  const rows = props.map((p) => ({ p, v: valuate(p, rates, pool), cs: currentScore(p, commute)?.score || null }));
   let filtered = rows.filter(({ p, v }) => {
     if (q && !(p.address || "").toLowerCase().includes(q.toLowerCase())) return false;
     if (dealFilter !== "all" && v.deal !== dealFilter) return false;
@@ -2189,6 +2195,7 @@ function ListView({ props, rates, pool, onOpen, onNew, onDel }) {
   const domOf = (p) => { const d = effectiveDom(p); return d == null ? -Infinity : d; };
   const payOf = (v) => (v.payment ? v.payment.total : Infinity);
   const verdictRank = { good: 0, neutral: 1, bad: 2 };
+  const cm = (x, f) => (x.cs ? f(x.cs) : Infinity); // unscored homes sort last
   filtered.sort((a, b) => {
     switch (sortBy) {
       case "bestValue": return gap(a.v) - gap(b.v);                        // biggest discount (most negative $ gap) first
@@ -2207,6 +2214,10 @@ function ListView({ props, rates, pool, onOpen, onNew, onDel }) {
       case "bedsHigh": return (num(b.p.beds) ?? -1) - (num(a.p.beds) ?? -1);
       case "bathsHigh": return (num(b.p.baths) ?? -1) - (num(a.p.baths) ?? -1);
       case "verdict": return (verdictRank[a.v.deal] ?? 1) - (verdictRank[b.v.deal] ?? 1);
+      case "commuteWeek": return cm(a, (s) => s.week_total) - cm(b, (s) => s.week_total);
+      case "commuteWorst": return cm(a, (s) => s.worst_total) - cm(b, (s) => s.worst_total);
+      case "commutePga": return cm(a, (s) => s.pga.avg_rt) - cm(b, (s) => s.pga.avg_rt);
+      case "commuteFs": return cm(a, (s) => s.fs.avg_rt) - cm(b, (s) => s.fs.avg_rt);
       default: return 0; // recent = insertion order
     }
   });
@@ -2248,6 +2259,10 @@ function ListView({ props, rates, pool, onOpen, onNew, onDel }) {
               <option value="bedsHigh">Most bedrooms</option>
               <option value="bathsHigh">Most bathrooms</option>
               <option value="verdict">Verdict (pursue first)</option>
+              <option value="commuteWeek">Commute: shortest week</option>
+              <option value="commuteWorst">Commute: best worst-case days</option>
+              <option value="commutePga">Commute: shortest PGA round trip</option>
+              <option value="commuteFs">Commute: shortest Four Seasons round trip</option>
               <option value="recent">Recently added</option>
             </select>
           </div>
@@ -2274,7 +2289,7 @@ function ListView({ props, rates, pool, onOpen, onNew, onDel }) {
         <div style={{ padding: "30px 20px", textAlign: "center", color: C.sub, fontSize: 13 }}>No properties match these filters.</div>
       )}
       <div style={{ display: "grid", gap: 12 }}>
-        {filtered.map(({ p, v }) => {
+        {filtered.map(({ p, v, cs }) => {
           const dealColor = v.deal === "good" ? C.good : v.deal === "bad" ? C.bad : C.sub;
           const dealLabel = v.deal === "good" ? "Worth pursuing" : v.deal === "bad" ? "Walk / lowball" : "Needs data";
           return (
@@ -2291,6 +2306,15 @@ function ListView({ props, rates, pool, onOpen, onNew, onDel }) {
                     ~{fmt(Math.round(v.payment.total))}/mo
                   </div>
                 )}
+              </div>
+              <div style={{ textAlign: "right", minWidth: 64 }}>
+                <div style={{ fontSize: 11, color: C.sub }}>Commute</div>
+                {cs ? (
+                  <>
+                    <div style={{ fontFamily: "'Fraunces', serif", fontSize: 18, fontWeight: 700, color: TIER[tiers.week(cs.week_total)].fg }}>{Math.round(cs.week_total)}</div>
+                    <div style={{ fontSize: 11, fontWeight: 600, color: C.sub, marginTop: 2 }}>min/wk</div>
+                  </>
+                ) : <div style={{ fontSize: 11.5, color: C.sub, marginTop: 4 }}>{propCoords(p) ? "Not scored" : "No coords"}</div>}
               </div>
               <div style={{ textAlign: "right" }}>
                 <div style={{ fontSize: 11, color: C.sub }}>Fair value</div>
@@ -2810,7 +2834,7 @@ This text is the listing's "${sourceLabel}" section — features are seller-desc
 
     // Apply the facts first so the user sees them immediately.
     update(patch);
-    // New property with no coordinates: geocode it (only when turned on in Commute setup).
+    // New property with no coordinates: geocode it.
     commuteCtx && commuteCtx.autoLocate(prop.id, patch.address || prop.address);
 
     // Then auto-fire the AI interpreter on each listing block as a SEPARATE
