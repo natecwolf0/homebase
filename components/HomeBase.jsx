@@ -1,5 +1,9 @@
 "use client";
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { C } from "../lib/theme";
+import { CommuteCtx, useCommute, CommuteView, CommuteHeaderLine, CompareCommuteRows, CompareCommuteMap, LocationCard, NeedsCheckBanner, CommuteSetupPanel, propCoords, currentScore } from "./Commute";
+import { geocodeAddress, scoreHome } from "../lib/commuteClient";
+import { feetBetween } from "../lib/commute";
 
 // ============================================================================
 // HOMEBASE — a comp-driven home valuation workbench for Nathan's Atlanta search
@@ -652,6 +656,15 @@ async function loadPool() {
     const r = await window.storage.get("compPool");
     return r ? JSON.parse(r.value) : { comps: [], updatedAt: null };
   } catch { return { comps: [], updatedAt: null }; }
+}
+async function loadCommute() {
+  try {
+    const r = await window.storage.get("commute");
+    return r ? JSON.parse(r.value) : { homes: {}, meta: {} };
+  } catch { return { homes: {}, meta: {} }; }
+}
+async function saveCommute(c) {
+  await window.storage.set("commute", JSON.stringify(c));
 }
 async function savePool(pool) {
   await window.storage.set("compPool", JSON.stringify(pool)); // single key, no shadow — throws on failure
@@ -1369,11 +1382,7 @@ function valuate(prop, rates, pool) {
 }
 
 // ================================ UI bits ===================================
-const C = {
-  ink: "#1a2b26", paper: "#faf8f3", panel: "#ffffff", line: "#dcd7cc",
-  moss: "#2f5d50", mossLt: "#e7efe9", clay: "#a8492f", clayLt: "#f5e6e0",
-  gold: "#b08428", sub: "#6b7671", good: "#2f6d4f", bad: "#9e3b2a", med: "#a5762a",
-};
+
 
 function Field({ label, hint, value, onChange, placeholder, suffix, defaultHint, type = "text", quickPaste, readOnly }) {
   const [showHint, setShowHint] = useState(false);
@@ -1443,7 +1452,10 @@ export default function App() {
   const [props, setProps] = useState([]);
   const [rates, setRates] = useState({ ...DEFAULT_APPRECIATION });
   const [pool, setPool] = useState({ comps: [], updatedAt: null });
+  const [commute, setCommute] = useState({ homes: {}, meta: {} });
+  const [scoring, setScoring] = useState({}); // propId -> {done,total} | {error}
   const [activeId, setActiveId] = useState(null);
+  const [editTab, setEditTab] = useState("facts");
   const [view, setView] = useState("list"); // list | edit | rates | compare | backup | pool
 
   // Always land at the top when navigating to a new page or opening a property.
@@ -1463,7 +1475,8 @@ export default function App() {
   // write, so an empty/transient state on load can never overwrite good data.
   useEffect(() => {
     (async () => {
-      const [p, r, poolRes] = await Promise.all([loadProps(), loadRates(), loadPoolWithRecovery()]);
+      const [p, r, poolRes, cm] = await Promise.all([loadProps(), loadRates(), loadPoolWithRecovery(), loadCommute()]);
+      setCommute(cm && typeof cm === "object" ? { homes: cm.homes || {}, meta: cm.meta || {} } : { homes: {}, meta: {} });
       setProps(p);
       setRates(r);
       setPool(poolRes.pool);
@@ -1481,6 +1494,7 @@ export default function App() {
         if (key === "properties" && Array.isArray(parsed)) setProps(parsed);
         else if (key === "appreciation" && parsed && typeof parsed === "object") setRates(parsed);
         else if (key === "compPool" && parsed && Array.isArray(parsed.comps)) setPool(parsed);
+        else if (key === "commute" && parsed && typeof parsed === "object") setCommute({ homes: parsed.homes || {}, meta: parsed.meta || {} });
       } catch {}
     };
     window.addEventListener("hb-remote", onRemote);
@@ -1514,6 +1528,103 @@ export default function App() {
     });
   }, []);
 
+  const commitCommute = useCallback((next) => {
+    setCommute((prev) => {
+      const value = typeof next === "function" ? next(prev) : next;
+      saveCommute(value).catch(() => {});
+      return value;
+    });
+  }, []);
+
+  // ---- commute + coordinates engine ----
+  // Latest values for async work (scoring takes ~20–40 s per home).
+  const propsRef = useRef(props); propsRef.current = props;
+  const commuteRef = useRef(commute); commuteRef.current = commute;
+  const ratesRef = useRef(rates); ratesRef.current = rates;
+  const chain = useRef(Promise.resolve());
+  const timers = useRef({});
+
+  // Score one home. Runs one at a time (queued) and saves only a complete score.
+  const scoreProperty = useCallback((id, opts = {}) => {
+    const job = chain.current.then(async () => {
+      const p = propsRef.current.find((x) => x.id === id);
+      const c = p && propCoords(p);
+      if (!c) return null;
+      if (!opts.force && currentScore(p, commuteRef.current)) return commuteRef.current.homes[id];
+      setScoring((s) => ({ ...s, [id]: { done: 0 } }));
+      try {
+        const res = await scoreHome(c.lat, c.lng, (pr) => setScoring((s) => ({ ...s, [id]: pr })));
+        const now = propsRef.current.find((x) => x.id === id);
+        const cNow = now && propCoords(now);
+        if (!cNow || cNow.lat !== c.lat || cNow.lng !== c.lng) { setScoring((s) => { const o = { ...s }; delete o[id]; return o; }); return null; } // coords moved meanwhile; a new run is scheduled
+        commitCommute((cm) => ({ ...cm, homes: { ...(cm.homes || {}), [id]: { ...res, address: now.address || "" } } }));
+        setScoring((s) => { const o = { ...s }; delete o[id]; return o; });
+        return res;
+      } catch (e) {
+        setScoring((s) => ({ ...s, [id]: { error: e.message || String(e) } }));
+        return null;
+      }
+    });
+    chain.current = job.catch(() => null);
+    return job;
+  }, [commitCommute]);
+
+  // Coordinates changed by a user action -> score after typing settles.
+  const scheduleScore = useCallback((id) => {
+    clearTimeout(timers.current[id]);
+    timers.current[id] = setTimeout(() => scoreProperty(id), 2500);
+  }, [scoreProperty]);
+
+  // Patch one property. Detects coordinate changes: hand edits are marked manual,
+  // and any accepted change schedules a commute score. Nothing else triggers scoring.
+  const applyPatch = useCallback((id, patch) => commitProps((ps) => ps.map((p) => {
+    if (p.id !== id) return p;
+    const pt = typeof patch === "function" ? patch(p) : patch;
+    const np = { ...p, ...pt };
+    const raw = (x) => `${x.compAnalysis?.lat ?? ""}|${x.compAnalysis?.lng ?? ""}`;
+    if (raw(np) !== raw(p) && !(pt && "coord" in pt)) np.coord = { status: "ok", source: "manual", at: new Date().toISOString() };
+    const sig = (x) => { const c = propCoords(x); return c ? `${c.lat},${c.lng}` : ""; };
+    if (sig(np) && sig(np) !== sig(p)) setTimeout(() => scheduleScore(id), 0);
+    return np;
+  })), [commitProps, scheduleScore]);
+
+  // Geocode a property's address. Never overwrites existing coordinates.
+  const geocodeFor = useCallback(async (id, opts = {}) => {
+    const p = propsRef.current.find((x) => x.id === id);
+    const address = opts.address || p?.address;
+    if (!p || !address) return { message: "No address to look up." };
+    const g = await geocodeAddress(address);
+    const mine = propCoords(p);
+    if (mine) {
+      const ft = g.lat != null ? Math.round(feetBetween(mine.lat, mine.lng, g.lat, g.lng)) : null;
+      return { message: g.lat != null ? `Google: ${g.matchedAddress} (${g.locationType}), about ${ft} ft from your coordinates. Not changed.` : "Google found no match. Your coordinates are unchanged." };
+    }
+    if (g.autoAccept) {
+      applyPatch(id, (cur) => ({ compAnalysis: { ...(cur.compAnalysis || {}), lat: String(g.lat), lng: String(g.lng) }, coord: { status: "ok", source: "auto", locationType: g.locationType, matchedAddress: g.matchedAddress, at: new Date().toISOString() } }));
+      return { message: "Found an exact rooftop match. Coordinates set automatically." };
+    }
+    applyPatch(id, { coord: { status: "check", reasons: g.reasons || [], suggestion: g.lat != null ? { lat: g.lat, lng: g.lng, locationType: g.locationType, matchedAddress: g.matchedAddress, reasons: g.reasons || [] } : null, at: new Date().toISOString() } });
+    return { message: "Google's match wasn't exact enough to accept automatically. Review it above." };
+  }, [applyPatch]);
+
+  // After "Read & fill with AI": auto-geocode new properties (when turned on in Commute setup).
+  const autoLocate = useCallback((id, address) => {
+    if (!ratesRef.current?.commuteSetup?.autoCoords) return;
+    setTimeout(() => {
+      const p = propsRef.current.find((x) => x.id === id);
+      if (!p || propCoords(p) || p.coord?.source === "manual" || p.coord?.status === "check") return;
+      geocodeFor(id, { address: address || p.address }).catch(() => {});
+    }, 300);
+  }, [geocodeFor]);
+
+  const commuteCtx = useMemo(() => ({
+    props, commute, commitCommute, scoring, scoreProperty, geocodeFor, autoLocate, geocodeOnly: geocodeAddress,
+    autoCoords: !!rates.commuteSetup?.autoCoords,
+    setAutoCoords: (on) => commitRates((r) => ({ ...r, commuteSetup: { ...(r.commuteSetup || {}), autoCoords: !!on } })),
+  }), [props, commute, commitCommute, scoring, scoreProperty, geocodeFor, autoLocate, rates.commuteSetup, commitRates]);
+
+  const openProp = (id, tab) => { setActiveId(id); setEditTab(tab || "facts"); setView("edit"); };
+
   const active = props.find((p) => p.id === activeId);
   useEffect(() => { if (loaded && view === "edit" && activeId && !active) { setActiveId(null); setView("list"); } }, [loaded, view, activeId, active]);
 
@@ -1527,12 +1638,16 @@ export default function App() {
       renovations: {}, environment: {}, criteriaCheck: {}, renoCustom: [], adjustments: [],
       compAnalysis: { radius: rates.defaults?.radius ?? "2" },
     };
-    commitProps((ps) => [...ps, p]); setActiveId(p.id); setView("edit");
+    commitProps((ps) => [...ps, p]); setActiveId(p.id); setEditTab("facts"); setView("edit");
   };
   // patch can be an object, or a function of the CURRENT property (used after slow AI calls,
   // so results merge into what's there now instead of overwriting checks ticked meanwhile)
-  const update = (patch) => commitProps((ps) => ps.map((p) => (p.id === activeId ? { ...p, ...(typeof patch === "function" ? patch(p) : patch) } : p)));
-  const del = (id) => { commitProps((ps) => ps.filter((p) => p.id !== id)); if (activeId === id) { setActiveId(null); setView("list"); } };
+  const update = (patch) => applyPatch(activeId, patch);
+  const del = (id) => {
+    commitProps((ps) => ps.filter((p) => p.id !== id));
+    if (commuteRef.current.homes?.[id]) commitCommute((cm) => { const h = { ...(cm.homes || {}) }; delete h[id]; return { ...cm, homes: h }; });
+    if (activeId === id) { setActiveId(null); setView("list"); }
+  };
 
   if (!loaded) return <div style={{ padding: 40, fontFamily: "Georgia, serif", color: C.sub }}>Loading your properties…</div>;
 
@@ -1586,20 +1701,24 @@ export default function App() {
         <div className="nav-scroll" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <NavBtn on={view === "list"} onClick={() => setView("list")}>Properties</NavBtn>
           <NavBtn on={view === "pool"} onClick={() => setView("pool")}>Comp&nbsp;Pool{pool.comps.length ? ` (${pool.comps.length})` : ""}</NavBtn>
+          <NavBtn on={view === "commute"} onClick={() => setView("commute")}>Commute</NavBtn>
           <NavBtn on={view === "compare"} onClick={() => setView("compare")}>Compare</NavBtn>
           <NavBtn on={view === "rates"} onClick={() => setView("rates")}>Assumptions</NavBtn>
           <NavBtn on={view === "backup"} onClick={() => setView("backup")}>Backup</NavBtn>
         </div>
       </header>
 
+      <CommuteCtx.Provider value={commuteCtx}>
       <main className="app-main">
-        {view === "list" && <ListView props={props} rates={rates} pool={pool} onOpen={(id) => { setActiveId(id); setView("edit"); }} onNew={newProp} onDel={del} />}
+        {view === "list" && <ListView props={props} rates={rates} pool={pool} onOpen={(id) => openProp(id)} onNew={newProp} onDel={del} />}
+        {view === "commute" && <CommuteView onOpen={openProp} />}
         {view === "rates" && <RatesView rates={rates} setRates={commitRates} props={props} setProps={commitProps} />}
         {view === "pool" && <CompPoolView pool={pool} setPool={commitPool} rates={rates} />}
         {view === "backup" && <BackupView props={props} rates={rates} pool={pool} setProps={commitProps} setRates={commitRates} setPool={commitPool} />}
-        {view === "compare" && <CompareView props={props} rates={rates} pool={pool} onOpen={(id) => { setActiveId(id); setView("edit"); }} />}
-        {view === "edit" && active && <EditView key={active.id} prop={active} rates={rates} pool={pool} update={update} onBack={() => setView("list")} onDel={() => del(active.id)} />}
+        {view === "compare" && <CompareView props={props} rates={rates} pool={pool} onOpen={(id) => openProp(id)} />}
+        {view === "edit" && active && <EditView key={active.id} prop={active} rates={rates} pool={pool} update={update} initialTab={editTab} onBack={() => setView("list")} onDel={() => del(active.id)} />}
       </main>
+      </CommuteCtx.Provider>
     </div>
   );
 }
@@ -1851,6 +1970,7 @@ Flag: non-arm's-length sales (price far below market, e.g. under ~$50/sqft or ab
 
 // starts fresh — so keep a copy of this text somewhere outside the app.
 function BackupView({ props, rates, pool, setProps, setRates, setPool }) {
+  const commuteCtx = useCommute();
   const [text, setText] = useState("");
   const [restoreText, setRestoreText] = useState("");
   const [status, setStatus] = useState("");
@@ -1871,7 +1991,7 @@ function BackupView({ props, rates, pool, setProps, setRates, setPool }) {
     } catch {}
     return best;
   };
-  const buildPayload = async () => ({ version: 2, exportedAt: new Date().toISOString(), properties: props, appreciation: rates, compPool: await bestPool() });
+  const buildPayload = async () => ({ version: 2, exportedAt: new Date().toISOString(), properties: props, appreciation: rates, compPool: await bestPool(), commute: commuteCtx?.commute });
 
   // Read back what's ACTUALLY in the database right now.
   const checkStorage = async () => {
@@ -1963,6 +2083,7 @@ function BackupView({ props, rates, pool, setProps, setRates, setPool }) {
       setProps(parsed.properties);
       if (parsed.appreciation) setRates(parsed.appreciation);
       if (parsed.compPool && setPool) setPool(parsed.compPool);
+      if (parsed.commute && parsed.commute.homes && commuteCtx) commuteCtx.commitCommute({ homes: parsed.commute.homes, meta: parsed.commute.meta || {} });
       setStatus(`Restored ${parsed.properties.length} propert${parsed.properties.length === 1 ? "y" : "ies"}${parsed.compPool ? ` and ${(parsed.compPool.comps || []).length} pool comps` : ""}. It's now saved to the shared database.`);
       setRestoreText("");
     } catch (e) {
@@ -2041,6 +2162,7 @@ function BackupView({ props, rates, pool, setProps, setRates, setPool }) {
       </div>
 
       {status && <div style={{ marginTop: 14, fontSize: 12.5, color: C.moss, background: C.mossLt, padding: "9px 12px", borderRadius: 8, lineHeight: 1.5 }}>{status}</div>}
+      <CommuteSetupPanel />
     </div>
   );
 }
@@ -2472,6 +2594,7 @@ function CompareView({ props, rates, pool, onOpen }) {
                   <th style={{ textAlign: "left", padding: "10px 8px", borderBottom: `2px solid ${C.ink}` }}></th>
                   <th onClick={() => onOpen(pA.id)} style={{ textAlign: "right", padding: "10px 8px", borderBottom: `2px solid ${C.ink}`, cursor: "pointer", maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{pA.address || "A"}</th>
                   <th onClick={() => onOpen(pB.id)} style={{ textAlign: "right", padding: "10px 8px", borderBottom: `2px solid ${C.ink}`, cursor: "pointer", maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{pB.address || "B"}</th>
+                  <th style={{ textAlign: "right", padding: "10px 8px", borderBottom: `2px solid ${C.ink}`, fontSize: 11, color: C.sub, fontWeight: 600 }}>Gap</th>
                 </tr>
               </thead>
               <tbody>
@@ -2482,9 +2605,11 @@ function CompareView({ props, rates, pool, onOpen }) {
                       <td style={{ padding: "9px 8px", borderBottom: `1px solid ${C.line}`, color: C.sub, fontSize: 12 }}>{label}</td>
                       <td style={{ padding: "9px 8px", borderBottom: `1px solid ${C.line}`, textAlign: "right", fontWeight: label === "Fair value" ? 700 : 500 }}>{aVal}</td>
                       <td style={{ padding: "9px 8px", borderBottom: `1px solid ${C.line}`, textAlign: "right", fontWeight: label === "Fair value" ? 700 : 500 }}>{bVal}</td>
+                      <td style={{ borderBottom: `1px solid ${C.line}` }} />
                     </tr>
                   );
                 })}
+                <CompareCommuteRows pA={pA} pB={pB} />
               </tbody>
             </table>
           </div>
@@ -2492,6 +2617,7 @@ function CompareView({ props, rates, pool, onOpen }) {
             <div style={{ fontSize: 11, letterSpacing: 0.5, textTransform: "uppercase", opacity: 0.7, marginBottom: 8, fontWeight: 600 }}>✦ AI comparison</div>
             {loading ? <div style={{ fontSize: 12.5, opacity: 0.7 }}>Weighing the two…</div> : <div style={{ fontSize: 12.5, lineHeight: 1.6, opacity: 0.95 }}>{insight}</div>}
           </div>
+          <CompareCommuteMap pA={pA} pB={pB} />
         </>
       )}
       {!bothPicked && <div style={{ color: C.sub, fontSize: 13, padding: "20px 0", textAlign: "center" }}>Select two different properties to see the comparison.</div>}
@@ -2500,7 +2626,7 @@ function CompareView({ props, rates, pool, onOpen }) {
 }
 
 // ------------------------------- edit view ----------------------------------
-function EditView({ prop, rates, pool, update, onBack, onDel }) {
+function EditView({ prop, rates, pool, update, onBack, onDel, initialTab }) {
   const v = useMemo(() => valuate(prop, rates, pool), [prop, rates, pool]);
   // Auto-mark flip signals once when the house's own recent sale shows up in the
   // pool. Remembers which sale it reacted to, so if you untick it, it stays off.
@@ -2511,7 +2637,7 @@ function EditView({ prop, rates, pool, update, onBack, onDel }) {
     if (prop.flipAuto === key) return;
     update({ flipSignals: true, flipAuto: key });
   }, [v.selfSale?.soldDate, v.selfSale?.price, prop.flipAuto]);
-  const [tab, setTab] = useState("facts"); // facts | assess | companalysis
+  const [tab, setTab] = useState(initialTab || "facts"); // facts | assess | companalysis
   const [showImport, setShowImport] = useState(false);
 
   return (
@@ -2528,6 +2654,7 @@ function EditView({ prop, rates, pool, update, onBack, onDel }) {
           </button>
         </div>
         {showImport && <ImportPanel prop={prop} update={update} rates={rates} onClose={() => setShowImport(false)} />}
+        <NeedsCheckBanner prop={prop} onGo={() => setTab("companalysis")} />
         <div style={{ display: "flex", gap: 6, marginBottom: 16, borderBottom: `1px solid ${C.line}` }}>
           {[["facts", "Facts"], ["assess", "Assessment"], ["companalysis", "Comp Analysis"]].map(([k, l]) => (
             <button key={k} onClick={() => setTab(k)} style={{ padding: "8px 12px", fontSize: 12.5, fontWeight: 600, cursor: "pointer", border: "none", background: "none", color: tab === k ? C.ink : C.sub, borderBottom: `2px solid ${tab === k ? C.moss : "transparent"}`, marginBottom: -1, fontFamily: "inherit" }}>{l}</button>
@@ -2621,6 +2748,7 @@ function EditView({ prop, rates, pool, update, onBack, onDel }) {
 }
 
 function ImportPanel({ prop, update, onClose, rates }) {
+  const commuteCtx = useCommute();
   const [raw, setRaw] = useState("");
   const [result, setResult] = useState(null);
   const [aiBusy, setAiBusy] = useState(false);
@@ -2682,6 +2810,8 @@ This text is the listing's "${sourceLabel}" section — features are seller-desc
 
     // Apply the facts first so the user sees them immediately.
     update(patch);
+    // New property with no coordinates: geocode it (only when turned on in Commute setup).
+    commuteCtx && commuteCtx.autoLocate(prop.id, patch.address || prop.address);
 
     // Then auto-fire the AI interpreter on each listing block as a SEPARATE
     // observation, merging their panel updates and insights.
@@ -3146,17 +3276,7 @@ ${addr || "(enter the property address first)"}`;
         Sets this property's <strong>coordinates and radius</strong>, and shows which pool comps are being evaluated. The valuation itself appears in the sidebar. Comps come from the shared <strong>Comp Pool</strong> ({(pool && pool.comps ? pool.comps.length : 0)} loaded).
       </div>
 
-      <div style={{ marginBottom: 10 }}>
-        <div style={{ fontSize: 10, color: C.sub, marginBottom: 2, fontWeight: 600 }}>Paste coordinates (lat, lng)</div>
-        <input
-          placeholder="33.93270811, -84.46369810"
-          onChange={(e) => {
-            const m = e.target.value.match(/(-?\d{1,3}\.\d+)\s*[,\s]\s*(-?\d{1,3}\.\d+)/);
-            if (m) setCA({ lat: m[1], lng: m[2] });
-          }}
-          style={{ width: "100%", padding: "7px 9px", border: `1px solid ${C.line}`, borderRadius: 6, fontSize: 12.5, fontFamily: "inherit", background: C.panel }} />
-        <div style={{ fontSize: 9.5, color: C.sub, marginTop: 2 }}>Paste a "lat, lng" pair (e.g. copied from Google Maps) — it fills both fields below.</div>
-      </div>
+      <LocationCard prop={prop} update={update} />
 
       <div className="quad-grid" style={{ marginBottom: 10 }}>
         <MiniInput label="Subject latitude" value={ca.lat} onChange={(x) => setCA({ lat: x })} ph="33.9810" />
@@ -3314,6 +3434,7 @@ My showing notes: ${notes.join(" | ") || "none"}.`;
       )}
 
       <div style={{ display: "inline-block", marginTop: 10, padding: "4px 11px", borderRadius: 20, background: dealColor, fontSize: 12, fontWeight: 700 }}>{dealText}</div>
+      <CommuteHeaderLine prop={prop} />
 
       {v.fairLikely == null && missing.length > 0 && (
         <div style={{ marginTop: 10, fontSize: 12, lineHeight: 1.5, background: "rgba(255,255,255,0.08)", borderRadius: 8, padding: "10px 12px" }}>
