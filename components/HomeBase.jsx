@@ -179,7 +179,7 @@ function readCompCSV(text, rates) {
     let lot = get("lot");
     const lotNum = num(lot);
     // normalize lot to acres if it's clearly sqft (>1000)
-    const lotAcres = lotNum != null ? (lotNum > 1000 ? +(lotNum / 43560).toFixed(3) : lotNum) : null;
+    const lotAcres = lotToAcres(lotNum);
     const saleYear = parseSaleYear(get("soldDate"));
     const factor = saleYear ? timeAdjust(price, saleYear, rates).factor : 1;
     comps.push({
@@ -268,6 +268,15 @@ function scoreComp(comp, subject, radius) {
 }
 
 // Full pipeline: screen, score, adjustment grid, weighted reconciliation.
+// Lot size -> acres. Exports give square feet, some sources give acres. No home here
+// sits on 100+ acres, so anything that large is square feet (e.g. an 871 sq ft lot).
+const LOT_SQFT_MIN = 100;
+function lotToAcres(v) {
+  const n = num(v);
+  if (n == null) return null;
+  return n >= LOT_SQFT_MIN ? +(n / 43560).toFixed(3) : n;
+}
+
 function analyzeComps(compList, subject, radius, factors) {
   // Months since sale is recomputed from the sold date on every run. (It used to be
   // stored when the comp was imported and never aged, so old sales slipped past
@@ -275,7 +284,8 @@ function analyzeComps(compList, subject, radius, factors) {
   const comps = (compList || []).filter((c) => c.include !== false && num(c.price) && num(c.sqft)).map((c) => {
     const d = c.soldDate ? new Date(c.soldDate) : null;
     const ok = d && !isNaN(d);
-    return { ...c, soldAt: ok ? d.getTime() : null, monthsOld: ok ? monthsSince(c.soldDate) : c.monthsOld };
+    // lotToAcres again here so comps already saved with a square-foot lot are read correctly
+    return { ...c, lot: lotToAcres(c.lot), soldAt: ok ? d.getTime() : null, monthsOld: ok ? monthsSince(c.soldDate) : c.monthsOld };
   });
   if (!comps.length) return null;
 
@@ -358,7 +368,7 @@ function readPoolCSV(text, rates) {
     const address = (get("address") || "").trim();
     if (!price || !sqft || !address) continue;
     const lotNum = num(get("lot"));
-    const lotAcres = lotNum != null ? (lotNum > 1000 ? +(lotNum / 43560).toFixed(3) : lotNum) : null;
+    const lotAcres = lotToAcres(lotNum);
     const saleYear = parseSaleYear(get("soldDate"));
     const factor = saleYear ? timeAdjust(price, saleYear, rates).factor : 1;
     // include a city/zip if present, to disambiguate geocoding
